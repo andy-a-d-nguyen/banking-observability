@@ -1,5 +1,5 @@
 import os
-from typing import List, TypedDict
+from typing import TypedDict
 
 from langchain_aws import BedrockEmbeddings, ChatBedrockConverse
 from langchain_community.vectorstores import FAISS
@@ -40,7 +40,6 @@ def synthesize_rca_node(state: IncidentState) -> IncidentState:
     llm = ChatBedrockConverse(
         model=ERGO_MODEL_ID,
         region_name=AWS_REGION,
-        temperature=0.2,
         max_tokens=8192,  # Recommended minimum for Amazon Ergo reasoning + final answer
     )
 
