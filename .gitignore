@@ -1,0 +1,46 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# uv & virtual environments
+.venv/
+venv/
+ENV/
+env/
+.uv/
+uv.lock
+
+# Jupyter & testing caches
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment variables & AWS credentials (never commit secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Raw data is tracked in Git; processed artifacts & trained binaries stay ignored
+data/processed/*
+!data/processed/.gitkeep
+models/*
+!models/.gitkeep
+*.joblib
+*.parquet
+*.faiss
+*.pkl
+
+# Streamlit & logs
+.streamlit/secrets.toml
+*.log
+logs/
+
+# OS metadata (Dockerfile and .dockerignore remain tracked)
+.DS_Store
+Thumbs.db
