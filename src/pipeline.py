@@ -1,11 +1,16 @@
 import json
 import os
+import time
 from pathlib import Path
 
+import faiss
 import joblib
 import numpy as np
 import pandas as pd
+from botocore.config import Config
+from botocore.exceptions import ClientError
 from langchain_aws import BedrockEmbeddings
+from langchain_community.docstore.in_memory import InMemoryDocstore
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from sklearn.cluster import KMeans
@@ -47,6 +52,30 @@ def _find_matching_column(df: pd.DataFrame, keywords: list[str]) -> str | None:
             if kw in col:
                 return col
     return None
+
+
+def _embed_documents_with_retry(
+    embeddings: BedrockEmbeddings,
+    texts: list[str],
+    batch_size: int = 8,
+    max_retries: int = 6,
+) -> list[list[float]]:
+    """Embed documents in small batches with exponential backoff on Bedrock throttling."""
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), batch_size):
+        chunk = texts[start : start + batch_size]
+        for attempt in range(max_retries):
+            try:
+                vectors.extend(embeddings.embed_documents(chunk))
+                time.sleep(0.35)
+                break
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code == "ThrottlingException" and attempt < max_retries - 1:
+                    time.sleep(min(2.0 * (2**attempt), 30.0))
+                    continue
+                raise
+    return vectors
 
 
 def load_and_clean_data() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -149,7 +178,7 @@ def load_and_clean_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     with open(PROC_DIR / "eda_summary.json", "w") as f:
         json.dump(
             {
-                "rows_processed": int(len(merged)),
+                "rows_processed": len(merged),
                 "correlations": corr_matrix,
                 "kpi_stats": merged[kpi_cols].describe().round(2).to_dict(),
             },
@@ -327,7 +356,7 @@ def build_log_clusters_and_rag(logs_df: pd.DataFrame) -> None:
     with open(MODEL_DIR / "log_cluster_map.json", "w") as f:
         json.dump(label_map, f)
 
-    docs = []
+    docs: list[Document] = []
     kb_path = RAW_DIR / "incident_knowledge_base.txt"
     if kb_path.exists():
         kb_text = kb_path.read_text(encoding="utf-8", errors="ignore")
@@ -346,7 +375,7 @@ def build_log_clusters_and_rag(logs_df: pd.DataFrame) -> None:
     rep_path = RAW_DIR / "incident_reports.csv"
     if rep_path.exists():
         rep_df = pd.read_csv(rep_path).fillna("")
-        for idx, row in rep_df.head(150).iterrows():
+        for idx, row in rep_df.head(50).iterrows():
             summary = " | ".join(
                 [f"{k}: {v}" for k, v in row.items() if str(v).strip()]
             )
@@ -369,11 +398,35 @@ def build_log_clusters_and_rag(logs_df: pd.DataFrame) -> None:
             )
         )
 
+    boto_config = Config(retries={"max_attempts": 8, "mode": "adaptive"})
     embeddings = BedrockEmbeddings(
         model_id="amazon.titan-embed-text-v2:0",
         region_name=AWS_REGION,
+        config=boto_config,
     )
-    vectorstore = FAISS.from_documents(docs, embeddings)
+
+    texts = [d.page_content for d in docs]
+    metadatas = [d.metadata for d in docs]
+    vectors = _embed_documents_with_retry(
+        embeddings, texts, batch_size=8, max_retries=6
+    )
+
+    dim = len(vectors[0])
+    index = faiss.IndexFlatL2(dim)
+    index.add(np.array(vectors, dtype=np.float32))
+    docstore = InMemoryDocstore(
+        {
+            str(i): Document(page_content=t, metadata=m)
+            for i, (t, m) in enumerate(zip(texts, metadatas))
+        }
+    )
+    index_to_docstore_id = {i: str(i) for i in range(len(texts))}
+    vectorstore = FAISS(
+        embedding_function=embeddings,
+        index=index,
+        docstore=docstore,
+        index_to_docstore_id=index_to_docstore_id,
+    )
     vectorstore.save_local(str(MODEL_DIR / "faiss_index"))
 
 
