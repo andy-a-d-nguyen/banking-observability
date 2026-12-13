@@ -5,6 +5,10 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from langchain_aws import BedrockEmbeddings
+from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
+from sklearn.cluster import KMeans
 from sklearn.ensemble import (
     IsolationForest,
     RandomForestClassifier,
@@ -29,7 +33,7 @@ AWS_REGION = os.getenv("AWS_REGION", "us-east-2")
 
 
 def _clean_numeric_series(s: pd.Series, fallback: float) -> pd.Series:
-    """Coerce values to finite float64 and impute missing/infinite values safely."""
+    """Coerce values to finite float64 and impute missing or infinite values safely."""
     cleaned = pd.to_numeric(s, errors="coerce").replace([np.inf, -np.inf], np.nan)
     med = cleaned.median()
     fill_val = fallback if pd.isna(med) else float(med)
@@ -46,7 +50,7 @@ def _find_matching_column(df: pd.DataFrame, keywords: list[str]) -> str | None:
 
 
 def load_and_clean_data() -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Task 1: Load datasets, standardize timestamps/types, handle nulls, and merge KPIs."""
+    """Task 1: Load raw datasets, standardize timestamps and types, and build unified KPIs."""
     tx_df = pd.read_csv(RAW_DIR / "transactions_fraud_train.csv")
     infra_df = pd.read_csv(RAW_DIR / "infrastructure_metrics.csv")
     logs_df = pd.read_csv(RAW_DIR / "application_logs.csv")
@@ -145,7 +149,7 @@ def load_and_clean_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     with open(PROC_DIR / "eda_summary.json", "w") as f:
         json.dump(
             {
-                "rows_processed": len(merged),
+                "rows_processed": int(len(merged)),
                 "correlations": corr_matrix,
                 "kpi_stats": merged[kpi_cols].describe().round(2).to_dict(),
             },
@@ -156,7 +160,7 @@ def load_and_clean_data() -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def train_predictive_models(df: pd.DataFrame) -> dict:
-    """Task 2: Forecasting, Incident Criticality Classification, and Anomaly Detection."""
+    """Task 2: Train forecasting, incident criticality classification, and anomaly models."""
     work = df.copy()
     base_cols = [
         "cpu_usage",
@@ -262,7 +266,7 @@ def train_predictive_models(df: pd.DataFrame) -> dict:
 
 
 def build_log_clusters_and_rag(logs_df: pd.DataFrame) -> None:
-    """Task 3: TF-IDF + KMeans Log Clustering & FAISS Knowledge Base creation."""
+    """Task 3: TF-IDF + KMeans log clustering and FAISS knowledge base creation."""
     msg_col = (
         _find_matching_column(logs_df, ["message", "msg", "log", "text", "description"])
         or logs_df.columns[-1]
@@ -273,3 +277,112 @@ def build_log_clusters_and_rag(logs_df: pd.DataFrame) -> None:
 
     vectorizer = TfidfVectorizer(max_features=500, stop_words="english")
     tfidf_matrix = vectorizer.fit_transform(log_texts)
+
+    n_clusters = 2 if tfidf_matrix.shape[0] >= 2 else 1
+    kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+    clusters = kmeans.fit_predict(tfidf_matrix)
+
+    infra_keywords = {
+        "cpu",
+        "memory",
+        "timeout",
+        "disk",
+        "network",
+        "node",
+        "db",
+        "connection",
+        "503",
+        "latency",
+    }
+    cluster_0_words = " ".join(
+        [log_texts[i].lower() for i in range(len(log_texts)) if clusters[i] == 0][:50]
+    )
+    c0_infra_hits = sum(1 for kw in infra_keywords if kw in cluster_0_words)
+    label_map = {
+        0: (
+            "Infrastructure Issue"
+            if c0_infra_hits >= 2
+            else "Business KPI / Payment Channel Issue"
+        ),
+        1: (
+            "Business KPI / Payment Channel Issue"
+            if c0_infra_hits >= 2
+            else "Infrastructure Issue"
+        ),
+    }
+
+    clustered_records = [
+        {
+            "log": text,
+            "cluster_id": int(cid),
+            "category": label_map.get(int(cid), "Infrastructure Issue"),
+        }
+        for text, cid in zip(log_texts[:200], clusters[:200])
+    ]
+    with open(PROC_DIR / "clustered_logs.json", "w") as f:
+        json.dump(clustered_records, f, indent=2)
+
+    joblib.dump(vectorizer, MODEL_DIR / "log_tfidf.joblib")
+    joblib.dump(kmeans, MODEL_DIR / "log_kmeans.joblib")
+    with open(MODEL_DIR / "log_cluster_map.json", "w") as f:
+        json.dump(label_map, f)
+
+    docs = []
+    kb_path = RAW_DIR / "incident_knowledge_base.txt"
+    if kb_path.exists():
+        kb_text = kb_path.read_text(encoding="utf-8", errors="ignore")
+        for idx, chunk in enumerate(kb_text.split("\n\n")):
+            if chunk.strip():
+                docs.append(
+                    Document(
+                        page_content=chunk.strip(),
+                        metadata={
+                            "source": "incident_knowledge_base.txt",
+                            "chunk": idx,
+                        },
+                    )
+                )
+
+    rep_path = RAW_DIR / "incident_reports.csv"
+    if rep_path.exists():
+        rep_df = pd.read_csv(rep_path).fillna("")
+        for idx, row in rep_df.head(150).iterrows():
+            summary = " | ".join(
+                [f"{k}: {v}" for k, v in row.items() if str(v).strip()]
+            )
+            if summary:
+                docs.append(
+                    Document(
+                        page_content=summary,
+                        metadata={"source": "incident_reports.csv", "row": int(idx)},
+                    )
+                )
+
+    if not docs:
+        docs.append(
+            Document(
+                page_content=(
+                    "NEFT/IMPS/RTGS latency spikes often correlate with database pool exhaustion "
+                    "or elevated CPU."
+                ),
+                metadata={"source": "default_runbook", "chunk": 0},
+            )
+        )
+
+    embeddings = BedrockEmbeddings(
+        model_id="amazon.titan-embed-text-v2:0",
+        region_name=AWS_REGION,
+    )
+    vectorstore = FAISS.from_documents(docs, embeddings)
+    vectorstore.save_local(str(MODEL_DIR / "faiss_index"))
+
+
+if __name__ == "__main__":
+    print("Running Task 1: Cleaning & Exploratory Correlation...")
+    unified_df, raw_logs = load_and_clean_data()
+    print("Running Task 2: Training Predictive & Anomaly Models...")
+    m = train_predictive_models(unified_df)
+    print("Saved Model Metrics:", m)
+    print("Running Task 3: Clustering Logs & Indexing Knowledge Base...")
+    build_log_clusters_and_rag(raw_logs)
+    print("Pipeline complete! Artifacts saved to ./models and ./data/processed.")
