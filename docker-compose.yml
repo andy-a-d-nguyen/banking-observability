@@ -2,22 +2,35 @@ services:
   backend:
     build: .
     container_name: banking-obs-api
-    command: uvicorn src.api:app --host 0.0.0.0 --port 8000
+    command: >
+      sh -c "python -u -m src.pipeline && uvicorn src.api:app --host 0.0.0.0 --port 8000"
     env_file:
       - .env
     environment:
-      - AWS_REGION=us-east-1
+      - AWS_REGION=us-east-2
       - ERGO_MODEL_ID=us.amazon.ergo-1.0
+    volumes:
+      - obs_models:/app/models
+      - obs_processed:/app/data/processed
     ports:
       - '8000:8000'
+    restart: unless-stopped
 
   frontend:
     build: .
     container_name: banking-obs-ui
-    command: streamlit run src/dashboard.py --server.port 8501 --server.address 0.0.0.0
+    command: >
+      sh -c "streamlit run src/dashboard.py --server.address=0.0.0.0 --server.port=8501"
+    env_file:
+      - .env
     environment:
       - API_URL=http://backend:8000
     ports:
       - '8501:8501'
     depends_on:
       - backend
+    restart: unless-stopped
+
+volumes:
+  obs_models:
+  obs_processed:
