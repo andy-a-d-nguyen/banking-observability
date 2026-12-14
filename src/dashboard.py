@@ -66,8 +66,20 @@ def fetch_kpis(row_limit: int) -> pd.DataFrame:
     resp = requests.get(f"{API_URL}/kpis", params={"limit": row_limit}, timeout=15)
     resp.raise_for_status()
     payload = resp.json()
-    records = payload.get("data", payload) if isinstance(payload, dict) else payload
-    return pd.DataFrame(records)
+
+    if isinstance(payload, dict):
+        for key in ("data", "records", "items", "kpis", "rows"):
+            if isinstance(payload.get(key), list):
+                return pd.DataFrame(payload[key])
+        # Column-oriented dict where each column maps index -> value (e.g. {"cpu_usage": {"0": 51.2}})
+        if payload and all(isinstance(v, dict) for v in payload.values()):
+            return pd.DataFrame.from_dict(payload, orient="columns")
+        return pd.DataFrame([payload])
+
+    if isinstance(payload, list):
+        return pd.DataFrame(payload)
+
+    return pd.DataFrame()
 
 
 @st.cache_data(ttl=30)
