@@ -1,103 +1,174 @@
+import hmac
 import os
+from urllib.parse import urljoin
 
 import pandas as pd
 import plotly.express as px
 import requests
 import streamlit as st
 
-API_URL = os.getenv("API_URL", "http://backend:8000")
+st.set_page_config(
+    page_title="Banking Operations Observability",
+    page_icon="🏦",
+    layout="wide",
+)
 
-st.set_page_config(page_title="Digital Banking Observability AI", layout="wide")
-st.title("Digital Banking Operations Observability & Predictive Intelligence")
+API_URL = os.getenv("API_URL", "http://backend:8000").rstrip("/")
 
-# Fetch KPI data
-resp = requests.get(f"{API_URL}/kpis?limit=60", timeout=15).json()
-df = pd.DataFrame(resp["records"])
-metrics = resp["metrics"]
-latest = df.iloc[-1]
 
-# Top KPI Cards
+def check_password() -> bool:
+    """Gate dashboard access behind UI_USERNAME and UI_PASSWORD before loading data."""
+    expected_user = os.getenv("UI_USERNAME", "admin")
+    expected_pass = os.getenv("UI_PASSWORD")
+
+    if not expected_pass:
+        st.error("UI_PASSWORD is not set in the environment.")
+        st.stop()
+
+    if st.session_state.get("authenticated", False):
+        return True
+
+    st.title("Banking Operations Observability — Sign In")
+    with st.form("login_form"):
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign In")
+
+    if submitted:
+        user_ok = hmac.compare_digest(username, expected_user)
+        pass_ok = hmac.compare_digest(password, expected_pass)
+        if user_ok and pass_ok:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Invalid username or password.")
+
+    return False
+
+
+if not check_password():
+    st.stop()
+
+with st.sidebar:
+    st.caption(f"Signed in as `{os.getenv('UI_USERNAME', 'admin')}`")
+    if st.button("Log out"):
+        st.session_state["authenticated"] = False
+        st.rerun()
+    limit = st.slider(
+        "KPI history rows", min_value=20, max_value=300, value=60, step=10
+    )
+    if st.button("Refresh data"):
+        st.cache_data.clear()
+
+
+@st.cache_data(ttl=15)
+def fetch_kpis(row_limit: int) -> pd.DataFrame:
+    resp = requests.get(f"{API_URL}/kpis", params={"limit": row_limit}, timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    records = payload.get("data", payload) if isinstance(payload, dict) else payload
+    return pd.DataFrame(records)
+
+
+@st.cache_data(ttl=30)
+def fetch_health() -> dict:
+    resp = requests.get(f"{API_URL}/health", timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def trigger_rca(query: str, row_limit: int) -> dict:
+    endpoint = urljoin(f"{API_URL}/", "rca")
+    resp = requests.post(
+        endpoint,
+        json={"query": query, "limit": row_limit},
+        timeout=120,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+st.title("Banking Operations Observability")
+
+try:
+    health = fetch_health()
+    st.caption(
+        f"Backend status: `{health.get('status', 'ok')}` | Region: `{health.get('region', 'us-east-2')}`"
+    )
+except requests.RequestException as exc:
+    st.warning(f"Backend health check unavailable: {exc}")
+
+try:
+    kpi_df = fetch_kpis(limit)
+except requests.RequestException as exc:
+    st.error(f"Failed to fetch KPIs from `{API_URL}/kpis`: {exc}")
+    st.stop()
+
+if kpi_df.empty:
+    st.info("No KPI records available yet.")
+    st.stop()
+
+latest = kpi_df.iloc[-1]
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric(
-    "Tx Success Rate",
-    f"{latest['tx_success_rate']:.2f}%",
-    f"Forecast: {latest['pred_tx_success_rate']}%",
-)
-c2.metric(
-    "API Latency",
-    f"{latest['api_latency_ms']:.0f} ms",
-    f"Forecast: {latest['pred_api_latency_ms']} ms",
-)
-c3.metric(
-    "CPU Utilization",
-    f"{latest['cpu_usage']:.1f}%",
-    f"Forecast: {latest['pred_cpu_usage']}%",
-)
-c4.metric("Incident Criticality", latest["criticality"])
-c5.metric("Anomalies (Last 60m)", int(df["is_anomaly"].sum()))
+c1.metric("TX Success Rate", f"{latest.get('tx_success_rate', 0):.2f}%")
+c2.metric("API Latency", f"{latest.get('api_latency_ms', 0):.1f} ms")
+c3.metric("Error Rate", f"{latest.get('error_rate', 0):.2f}%")
+c4.metric("CPU Usage", f"{latest.get('cpu_usage', 0):.1f}%")
+c5.metric("Memory Usage", f"{latest.get('memory_usage', 0):.1f}%")
 
-with st.expander("Model Evaluation Benchmarks (Task 2)"):
-    st.json(metrics)
-
-tab1, tab2, tab3 = st.tabs(
-    [
-        "Real-Time & Forecasted KPIs",
-        "Log Clustering & Classification",
-        "Agentic AI Root Cause Assistant (Amazon Ergo)",
+x_axis = "timestamp" if "timestamp" in kpi_df.columns else kpi_df.index
+metric_cols = [
+    c
+    for c in [
+        "tx_success_rate",
+        "api_latency_ms",
+        "error_rate",
+        "cpu_usage",
+        "memory_usage",
     ]
+    if c in kpi_df.columns
+]
+
+if metric_cols:
+    melted = kpi_df.melt(
+        id_vars=[x_axis] if x_axis in kpi_df.columns else None,
+        value_vars=metric_cols,
+        var_name="metric",
+        value_name="value",
+    )
+    fig = px.line(
+        melted, x=x_axis, y="value", color="metric", facet_row="metric", height=700
+    )
+    fig.update_yaxes(matches=None)
+    st.plotly_chart(fig, use_container_width=True)
+
+with st.expander("Recent KPI Rows", expanded=False):
+    st.dataframe(kpi_df.tail(25), use_container_width=True)
+
+st.divider()
+st.subheader("Agentic Root Cause Analysis (RCA)")
+
+default_query = (
+    "Investigate recent API latency, CPU/memory pressure, and error rate spikes "
+    "and assess impact on NEFT, IMPS, and RTGS payment channels."
 )
+rca_query = st.text_area("Incident / RCA Query", value=default_query, height=90)
 
-with tab1:
-    col_a, col_b = st.columns(2)
-    with col_a:
-        fig_tx = px.line(
-            df,
-            x="timestamp",
-            y=["tx_success_rate", "pred_tx_success_rate"],
-            title="Transaction Success Rate: Actual vs. Predicted (%)",
-        )
-        st.plotly_chart(fig_tx, use_container_width=True)
-    with col_b:
-        fig_lat = px.line(
-            df,
-            x="timestamp",
-            y=["api_latency_ms", "pred_api_latency_ms"],
-            title="API Latency: Actual vs. Predicted (ms)",
-        )
-        st.plotly_chart(fig_lat, use_container_width=True)
-
-with tab2:
-    logs_data = requests.get(f"{API_URL}/logs", timeout=15).json()["logs"]
-    logs_df = pd.DataFrame(logs_data)
-    st.subheader("Clustered Application Logs")
-    st.bar_chart(logs_df["category"].value_counts())
-    st.dataframe(logs_df.head(50), use_container_width=True)
-
-    st.subheader("Live Log Classifier")
-    sample_log = st.text_input(
-        "Test a raw log line:",
-        "ERROR [IMPS-Gateway] DB connection pool timeout after 5000ms",
-    )
-    if st.button("Classify Log"):
-        res = requests.post(
-            f"{API_URL}/logs/classify", json={"message": sample_log}, timeout=15
-        ).json()
-        st.info(f"Assigned Issue Category: **{res['category']}**")
-
-with tab3:
-    st.subheader("Autonomous Root Cause Analysis (LangGraph + Amazon Ergo-1.0)")
-    user_q = st.text_area(
-        "Ask about current anomalies, degradation risk, or payment channel failures:",
-        "Why is API latency spiking and how does it affect IMPS/NEFT transaction success rates?",
-    )
-    if st.button("Run Agentic RCA"):
+if st.button("Run Agentic RCA", type="primary"):
+    if not rca_query.strip():
+        st.warning("Enter an RCA query before running analysis.")
+    else:
         with st.spinner(
-            "Retrieving historical runbooks & reasoning with Amazon Ergo-1.0..."
+            "Running LangGraph RCA workflow against telemetry, logs, and Bedrock..."
         ):
-            rca_res = requests.post(
-                f"{API_URL}/rca", json={"query": user_q}, timeout=90
-            ).json()
-            st.markdown(rca_res["rca_report"])
-            with st.expander("Retrieved RAG Knowledge Base Sources"):
-                for src in rca_res["sources"]:
-                    st.write(src)
+            try:
+                rca_result = trigger_rca(rca_query.strip(), limit)
+                report_text = (
+                    rca_result.get("rca_report")
+                    or rca_result.get("report")
+                    or rca_result.get("analysis")
+                    or str(rca_result)
+                )
+                st.markdown(report_text)
+            except requests.RequestException as exc:
+                st.error(f"RCA request failed: {exc}")
